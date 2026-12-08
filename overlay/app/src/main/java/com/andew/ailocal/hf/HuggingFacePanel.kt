@@ -89,7 +89,7 @@ fun HuggingFacePanel(
                 value = token, onValueChange = { token = it }, singleLine = true,
                 modifier = Modifier.weight(1f),
                 visualTransformation = PasswordVisualTransformation(),
-                label = { Text("Token HF (opsional, untuk repo gated)") }
+                label = { Text("Token HF (wajib untuk chat online & repo gated)") }
             )
             OutlinedButton(onClick = {
                 client.token = token
