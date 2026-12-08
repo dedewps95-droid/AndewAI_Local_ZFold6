@@ -23,6 +23,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.andew.ailocal.ai.*
 import com.andew.ailocal.diagnostics.DeviceDiagnostics
+import com.andew.ailocal.hf.HuggingFaceClient
+import com.andew.ailocal.hf.HuggingFacePanel
 import com.andew.ailocal.model.ModelStore
 import com.andew.ailocal.ui.AndewTheme
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +37,7 @@ private data class ChatMessage(val role: String, val text: String)
 class MainActivity : ComponentActivity() {
     private lateinit var store: ModelStore
     private lateinit var engine: LlamaCliEngine
+    private lateinit var hf: HuggingFaceClient
     private var pendingImport by mutableStateOf<Uri?>(null)
     private val picker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> pendingImport = uri }
 
@@ -42,6 +45,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         store = ModelStore(this)
         engine = LlamaCliEngine(this)
+        hf = HuggingFaceClient(this)
         setContent {
             val scope = rememberCoroutineScope()
             var models by remember { mutableStateOf(store.list()) }
@@ -51,7 +55,7 @@ class MainActivity : ComponentActivity() {
             var running by remember { mutableStateOf(false) }
             var status by remember { mutableStateOf("Menyiapkan engine lokal…") }
             var diagnostics by remember { mutableStateOf(DeviceDiagnostics.memory(this@MainActivity)) }
-            var messages by remember { mutableStateOf(listOf(ChatMessage("system", "Andew AI Local siap. Import model GGUF untuk mulai."))) }
+            var messages by remember { mutableStateOf(listOf(ChatMessage("system", "Andew AI Local siap. Import model GGUF atau download dari Hugging Face (menu Model) untuk mulai."))) }
             var activeNav by remember { mutableStateOf("Chat") }
 
             LaunchedEffect(Unit) {
@@ -115,6 +119,12 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onStop = { engine.cancel(); running = false },
+                            hf = hf,
+                            onDownloaded = { f ->
+                                models = store.list()
+                                selected = f
+                                status = "Model aktif • ${f.name}"
+                            },
                             models = models,
                             selected = selected,
                             onSelectModel = { selected = it },
@@ -186,6 +196,8 @@ private fun MainWorkspace(
     onImport: () -> Unit,
     onSelfTest: () -> Unit,
     onStop: () -> Unit,
+    hf: HuggingFaceClient,
+    onDownloaded: (java.io.File) -> Unit,
     models: List<java.io.File>,
     selected: java.io.File?,
     onSelectModel: (java.io.File) -> Unit,
@@ -247,6 +259,8 @@ private fun MainWorkspace(
                             OutlinedButton(onClick = onImport) { Text("Lampirkan GGUF") }
                             OutlinedButton(onClick = onSelfTest) { Text("Self-test") }
                         }
+                    } else if (activeNav == "Model") {
+                        HuggingFacePanel(hf, Modifier.weight(1f), onDownloaded)
                     } else {
                         Text("Modul $activeNav sedang dipersiapkan sebagai workspace khusus.", color = Color(0xFF9AA6B2))
                         Text("Engine dan struktur modul sudah dipisahkan agar fitur dapat ditambahkan tanpa merusak inference core.", color = Color(0xFF7E8995), fontSize = 13.sp)
@@ -294,6 +308,7 @@ private fun RightPanel(
         InfoCard("PRIVASI") {
             Text("100% Offline Core", color = Color(0xFF63FF9C), fontWeight = FontWeight.SemiBold)
             Text("Tidak perlu API key untuk inference lokal.", color = Color(0xFF8B97A3), fontSize = 12.sp)
+            Text("Internet hanya untuk download model Hugging Face (menu Model).", color = Color(0xFF8B97A3), fontSize = 12.sp)
         }
         InfoCard("TARGET DEVICE") {
             Text("Galaxy Z Fold6", color = Color.White, fontWeight = FontWeight.SemiBold)

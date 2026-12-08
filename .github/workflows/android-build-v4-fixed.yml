@@ -33,6 +33,10 @@ jobs:
           PROJECT_ROOT="$(find rc8-source -type f -name settings.gradle.kts -print -quit | xargs -r dirname)"
           test -n "$PROJECT_ROOT" || { echo "ERROR: Android project root not found."; exit 1; }
           test -f MainActivity_FIXED.kt || { echo "ERROR: MainActivity_FIXED.kt missing from repository."; exit 1; }
+          # Overlay: Hugging Face model downloader + INTERNET permission
+          test -d overlay || { echo "ERROR: overlay/ missing from repository."; exit 1; }
+          cp -a overlay/. "$PROJECT_ROOT/"
+          echo "Applied overlay files:"; (cd overlay && find . -type f)
           install -m 0644 MainActivity_FIXED.kt "$PROJECT_ROOT/app/src/main/java/com/andew/ailocal/MainActivity.kt"
           echo "Applied fixed MainActivity.kt"
           grep -n "private fun RowScope.QuickCard" "$PROJECT_ROOT/app/src/main/java/com/andew/ailocal/MainActivity.kt"

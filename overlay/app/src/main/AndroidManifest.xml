@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Only used to download GGUF models from Hugging Face. Inference stays offline. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <application android:theme="@style/Theme.AndewAI" android:label="Andew AI Local" android:allowBackup="false" android:supportsRtl="true">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
