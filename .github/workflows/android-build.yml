@@ -47,6 +47,11 @@ jobs:
           test -f "$FIXED" || { echo "ERROR: MainActivity_FIXED.kt missing."; exit 1; }
           install -m 0644 "$FIXED" app/src/main/java/com/andew/ailocal/MainActivity.kt
 
+          # Overlay: Hugging Face model downloader + INTERNET permission
+          test -d "$GITHUB_WORKSPACE/overlay" || { echo "ERROR: overlay/ missing."; exit 1; }
+          cp -a "$GITHUB_WORKSPACE/overlay/." .
+          echo "Applied overlay files:"; (cd "$GITHUB_WORKSPACE/overlay" && find . -type f)
+
           # Force Java/Kotlin to the same JVM target. This fixes the previous
           # compileDebugJavaWithJavac=1.8 vs compileDebugKotlin=17 failure.
           python3 - <<'PY'
@@ -88,6 +93,9 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # Default also installs the legacy 'tools' package, which no longer exists.
+          packages: platform-tools
 
       - name: Install Android tools
         run: |
