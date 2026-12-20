@@ -10,7 +10,9 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class HfModel(val id: String, val downloads: Long, val likes: Long, val gated: Boolean)
 
@@ -34,12 +36,17 @@ class HuggingFaceClient(private val context: Context) {
     private val prefs = context.getSharedPreferences("huggingface", Context.MODE_PRIVATE)
     private val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
     private val cancelled = AtomicBoolean(false)
+    private val active = AtomicReference<HttpURLConnection?>(null)
 
     var token: String
         get() = prefs.getString(KEY_TOKEN, "").orEmpty()
         set(value) { prefs.edit().putString(KEY_TOKEN, value.trim()).apply() }
 
-    fun cancel() = cancelled.set(true)
+    /** Cancels a running download and interrupts a read that is blocked on the network. */
+    fun cancel() {
+        cancelled.set(true)
+        active.get()?.disconnect()
+    }
 
     /** Search repositories tagged gguf, most downloaded first. */
     fun search(query: String, limit: Int = 25): List<HfModel> {
@@ -61,15 +68,24 @@ class HuggingFaceClient(private val context: Context) {
     /** List every .gguf file in a repo (recursive), smallest first. */
     fun listGguf(repoId: String, revision: String = "main"): List<HfFile> {
         val repo = validRepo(repoId)
-        val json = getText("$API/models/$repo/tree/${enc(revision)}?recursive=true")
-        val arr = JSONArray(json)
-        return (0 until arr.length()).mapNotNull { i ->
-            val o = arr.getJSONObject(i)
-            val path = o.optString("path")
-            if (o.optString("type") != "file" || !path.lowercase().endsWith(".gguf")) return@mapNotNull null
-            val size = o.optJSONObject("lfs")?.optLong("size") ?: o.optLong("size")
-            HfFile(path, size)
-        }.sortedBy { it.size }
+        val files = mutableListOf<HfFile>()
+        // The tree API is paginated: follow the Link: <...>; rel="next" cursor until the end.
+        var next: String? = "$API/models/$repo/tree/${enc(revision)}?recursive=true"
+        var pages = 0
+        while (next != null) {
+            check(++pages <= MAX_TREE_PAGES) { "Repo terlalu besar untuk ditampilkan (lebih dari $MAX_TREE_PAGES halaman)." }
+            val (json, link) = getPage(next)
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val path = o.optString("path")
+                if (o.optString("type") != "file" || !path.lowercase().endsWith(".gguf")) continue
+                val size = o.optJSONObject("lfs")?.optLong("size") ?: o.optLong("size")
+                files += HfFile(path, size)
+            }
+            next = nextLink(link, next)
+        }
+        return files.sortedBy { it.size }
     }
 
     /**
@@ -89,23 +105,32 @@ class HuggingFaceClient(private val context: Context) {
         val safe = baseName.replace(Regex("[^A-Za-z0-9._-]"), "_")
         require(safe.lowercase().endsWith(".gguf")) { "Bukan file GGUF: ${file.path}" }
 
-        if (file.size > 0) {
-            val free = StatFs(modelsDir.absolutePath).availableBytes
-            require(free > file.size + 512L * 1024 * 1024) {
-                "Storage tidak cukup. Butuh sekitar ${file.size / 1024 / 1024} MB + ruang kerja."
-            }
-        }
-
         val target = File(modelsDir, safe)
-        val temp = File(modelsDir, ".$safe.partial")
+        // Key the partial file by its source (repo, revision, path), so a file with the
+        // same name from another repo never resumes onto these bytes.
+        val temp = File(modelsDir, ".$safe.${sourceKey(repo, revision, file.path)}.partial")
+        // Partial from older builds had no source key; its origin is unknown, so drop it.
+        File(modelsDir, ".$safe.partial").takeIf { it.exists() }?.delete()
         val encodedPath = file.path.split('/').joinToString("/") { enc(it) }
         val url = "$BASE/$repo/resolve/${enc(revision)}/$encodedPath?download=true"
 
         var existing = if (temp.exists()) temp.length() else 0L
+        if (file.size > 0) {
+            if (existing > file.size) { temp.delete(); existing = 0L }
+            // availableBytes already excludes the partial, so only the rest must fit.
+            val remaining = file.size - existing
+            val free = StatFs(modelsDir.absolutePath).availableBytes
+            require(free > remaining + RESERVE_BYTES) {
+                "Storage tidak cukup. Butuh sekitar ${remaining / 1024 / 1024} MB lagi + ruang kerja."
+            }
+        }
+
         val conn = open(url).apply {
             if (existing > 0) setRequestProperty("Range", "bytes=$existing-")
         }
+        active.set(conn)
         try {
+            if (cancelled.get()) throw IOException(CANCELLED)
             val code = conn.responseCode
             when {
                 code == HttpURLConnection.HTTP_PARTIAL -> Unit
@@ -127,8 +152,13 @@ class HuggingFaceClient(private val context: Context) {
                         var lastReport = 0L
                         onProgress(done, total)
                         while (true) {
-                            if (cancelled.get()) throw IOException("Download dibatalkan.")
-                            val n = input.read(buf)
+                            if (cancelled.get()) throw IOException(CANCELLED)
+                            val n = try {
+                                input.read(buf)
+                            } catch (e: IOException) {
+                                // cancel() disconnects the socket to unblock a stalled read.
+                                if (cancelled.get()) throw IOException(CANCELLED) else throw e
+                            }
                             if (n < 0) break
                             output.write(buf, 0, n)
                             done += n
@@ -143,7 +173,11 @@ class HuggingFaceClient(private val context: Context) {
                     }
                 }
             }
+        } catch (e: IOException) {
+            if (cancelled.get()) throw IOException(CANCELLED)
+            throw e
         } finally {
+            active.compareAndSet(conn, null)
             conn.disconnect()
         }
 
@@ -164,16 +198,38 @@ class HuggingFaceClient(private val context: Context) {
         return target
     }
 
-    private fun getText(url: String): String {
+    private fun getText(url: String): String = getPage(url).first
+
+    /** Returns the body and the raw Link header (null when absent). */
+    private fun getPage(url: String): Pair<String, String?> {
         val conn = open(url)
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw IOException(httpError(code, conn))
-            return conn.inputStream.bufferedReader().use { it.readText() }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            return body to conn.getHeaderField("Link")
         } finally {
             conn.disconnect()
         }
     }
+
+    /** Parses the rel="next" URL from a Link header, resolved against [current]. */
+    private fun nextLink(header: String?, current: String): String? {
+        if (header.isNullOrBlank()) return null
+        val part = header.split(',').firstOrNull { p ->
+            p.split(';').drop(1).any { it.trim().replace("\"", "").equals("rel=next", ignoreCase = true) }
+        } ?: return null
+        val raw = part.substringAfter('<', "").substringBefore('>', "").trim()
+        if (raw.isEmpty()) return null
+        val next = URL(URL(current), raw)
+        // Only follow pages on the Hub itself.
+        return next.toString().takeIf { next.protocol == "https" && next.host == URL(BASE).host }
+    }
+
+    private fun sourceKey(repo: String, revision: String, path: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest("$repo@$revision/$path".toByteArray(Charsets.UTF_8))
+            .take(8).joinToString("") { "%02x".format(it) }
 
     private fun open(url: String): HttpURLConnection =
         (URL(url).openConnection() as HttpURLConnection).apply {
@@ -210,5 +266,8 @@ class HuggingFaceClient(private val context: Context) {
         private const val BASE = "https://huggingface.co"
         private const val API = "$BASE/api"
         private const val KEY_TOKEN = "token"
+        private const val RESERVE_BYTES = 512L * 1024 * 1024
+        private const val MAX_TREE_PAGES = 100
+        private const val CANCELLED = "Download dibatalkan."
     }
 }
