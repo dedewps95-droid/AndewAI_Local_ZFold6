@@ -23,6 +23,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.andew.ailocal.ai.*
 import com.andew.ailocal.diagnostics.DeviceDiagnostics
+import com.andew.ailocal.hf.HfChatClient
+import com.andew.ailocal.hf.HuggingFaceClient
+import com.andew.ailocal.hf.HuggingFacePanel
 import com.andew.ailocal.model.ModelStore
 import com.andew.ailocal.ui.AndewTheme
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +38,8 @@ private data class ChatMessage(val role: String, val text: String)
 class MainActivity : ComponentActivity() {
     private lateinit var store: ModelStore
     private lateinit var engine: LlamaCliEngine
+    private lateinit var hf: HuggingFaceClient
+    private lateinit var chat: HfChatClient
     private var pendingImport by mutableStateOf<Uri?>(null)
     private val picker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> pendingImport = uri }
 
@@ -42,6 +47,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         store = ModelStore(this)
         engine = LlamaCliEngine(this)
+        hf = HuggingFaceClient(this)
+        chat = HfChatClient(this)
         setContent {
             val scope = rememberCoroutineScope()
             var models by remember { mutableStateOf(store.list()) }
@@ -51,8 +58,11 @@ class MainActivity : ComponentActivity() {
             var running by remember { mutableStateOf(false) }
             var status by remember { mutableStateOf("Menyiapkan engine lokal…") }
             var diagnostics by remember { mutableStateOf(DeviceDiagnostics.memory(this@MainActivity)) }
-            var messages by remember { mutableStateOf(listOf(ChatMessage("system", "Andew AI Local siap. Import model GGUF untuk mulai."))) }
+            var messages by remember { mutableStateOf(listOf(ChatMessage("system", "Andew AI Local siap. Import model GGUF atau download dari Hugging Face (menu Model) untuk mulai."))) }
             var activeNav by remember { mutableStateOf("Chat") }
+            var online by remember { mutableStateOf(chat.online) }
+            var chatModel by remember { mutableStateOf(chat.model) }
+            var stopRequested by remember { mutableStateOf(false) }
 
             LaunchedEffect(Unit) {
                 status = engine.prepareRuntime().fold({ "Online (Lokal) • llama.cpp b10603" }, { "Runtime error: ${it.message}" })
@@ -81,15 +91,25 @@ class MainActivity : ComponentActivity() {
                             onInput = { input = it },
                             onSend = {
                                 val prompt = input.trim()
-                                if (prompt.isNotEmpty() && selected != null && !running) {
+                                val useOnline = online
+                                if (prompt.isNotEmpty() && (useOnline || selected != null) && !running) {
+                                    // Conversation so far for the online model (system note and errors left out).
+                                    val history = messages
+                                        .filter { (it.role == "user" || it.role == "assistant") && it.text.isNotBlank() && !it.text.startsWith("[ERROR]") }
+                                        .map { it.role to it.text } + ("user" to prompt)
                                     input = ""
-                                    messages = messages + ChatMessage("user", prompt)
-                                    messages = messages + ChatMessage("assistant", "")
+                                    messages = messages + ChatMessage("user", prompt) + ChatMessage("assistant", "")
                                     running = true
+                                    stopRequested = false
                                     scope.launch {
                                         val index = messages.lastIndex
                                         val result = runCatching {
-                                            engine.generate(requireNotNull(selected), prompt, profile).collect { chunk ->
+                                            val stream = if (useOnline) {
+                                                chat.generate(hf.token, history, profile.maxTokens, profile.temperature)
+                                            } else {
+                                                engine.generate(requireNotNull(selected), prompt, profile)
+                                            }
+                                            stream.collect { chunk ->
                                                 messages = messages.toMutableList().also { list ->
                                                     list[index] = list[index].copy(text = list[index].text + chunk)
                                                 }
@@ -97,7 +117,11 @@ class MainActivity : ComponentActivity() {
                                         }
                                         if (result.isFailure) {
                                             messages = messages.toMutableList().also { list ->
-                                                list[index] = list[index].copy(text = "[ERROR] ${result.exceptionOrNull()?.message}")
+                                                list[index] = if (stopRequested) {
+                                                    list[index].copy(text = list[index].text + " ⏹")
+                                                } else {
+                                                    list[index].copy(text = "[ERROR] ${result.exceptionOrNull()?.message}")
+                                                }
                                             }
                                         }
                                         running = false
@@ -114,7 +138,17 @@ class MainActivity : ComponentActivity() {
                                     diagnostics = withContext(Dispatchers.IO) { DeviceDiagnostics.memory(this@MainActivity) }
                                 }
                             },
-                            onStop = { engine.cancel(); running = false },
+                            onStop = { stopRequested = true; engine.cancel(); chat.cancel(); running = false },
+                            hf = hf,
+                            online = online,
+                            onOnline = { online = it; chat.online = it },
+                            chatModel = chatModel,
+                            onChatModel = { chatModel = it; chat.model = it },
+                            onDownloaded = { f ->
+                                models = store.list()
+                                selected = f
+                                status = "Model aktif • ${f.name}"
+                            },
                             models = models,
                             selected = selected,
                             onSelectModel = { selected = it },
@@ -186,6 +220,12 @@ private fun MainWorkspace(
     onImport: () -> Unit,
     onSelfTest: () -> Unit,
     onStop: () -> Unit,
+    hf: HuggingFaceClient,
+    online: Boolean,
+    onOnline: (Boolean) -> Unit,
+    chatModel: String,
+    onChatModel: (String) -> Unit,
+    onDownloaded: (java.io.File) -> Unit,
     models: List<java.io.File>,
     selected: java.io.File?,
     onSelectModel: (java.io.File) -> Unit,
@@ -237,16 +277,31 @@ private fun MainWorkspace(
                             }
                         }
                         Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            FilterChip(!online, { onOnline(false) }, label = { Text("Lokal (GGUF)") }, enabled = !running)
+                            FilterChip(online, { onOnline(true) }, label = { Text("Online (Hugging Face)") }, enabled = !running)
+                            if (online) {
+                                OutlinedTextField(
+                                    value = chatModel, onValueChange = onChatModel, singleLine = true,
+                                    modifier = Modifier.weight(1f), enabled = !running,
+                                    label = { Text("Model HF, mis. ${HfChatClient.DEFAULT_MODEL}") }
+                                )
+                            }
+                        }
+                        if (online) Text("Mode online: pesan dikirim ke Hugging Face. Token diatur di menu Model.", color = Color(0xFFFFC56B), fontSize = 11.sp)
+                        Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Bottom) {
                             OutlinedTextField(value = input, onValueChange = onInput, modifier = Modifier.weight(1f), placeholder = { Text("Apa yang ingin Anda kerjakan hari ini?") }, maxLines = 4)
                             if (running) Button(onClick = onStop) { Text("Stop") }
-                            else Button(onClick = onSend, enabled = selected != null && input.isNotBlank()) { Text("Kirim  ➤") }
+                            else Button(onClick = onSend, enabled = (online || selected != null) && input.isNotBlank()) { Text("Kirim  ➤") }
                         }
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = onImport) { Text("Lampirkan GGUF") }
                             OutlinedButton(onClick = onSelfTest) { Text("Self-test") }
                         }
+                    } else if (activeNav == "Model") {
+                        HuggingFacePanel(hf, Modifier.weight(1f), onDownloaded)
                     } else {
                         Text("Modul $activeNav sedang dipersiapkan sebagai workspace khusus.", color = Color(0xFF9AA6B2))
                         Text("Engine dan struktur modul sudah dipisahkan agar fitur dapat ditambahkan tanpa merusak inference core.", color = Color(0xFF7E8995), fontSize = 13.sp)
@@ -294,6 +349,7 @@ private fun RightPanel(
         InfoCard("PRIVASI") {
             Text("100% Offline Core", color = Color(0xFF63FF9C), fontWeight = FontWeight.SemiBold)
             Text("Tidak perlu API key untuk inference lokal.", color = Color(0xFF8B97A3), fontSize = 12.sp)
+            Text("Internet hanya untuk download model dan mode chat Online (Hugging Face), bila dipilih.", color = Color(0xFF8B97A3), fontSize = 12.sp)
         }
         InfoCard("TARGET DEVICE") {
             Text("Galaxy Z Fold6", color = Color.White, fontWeight = FontWeight.SemiBold)
